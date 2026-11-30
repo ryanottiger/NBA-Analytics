@@ -81,7 +81,16 @@ missing = games["GameMinutes"].isna().sum()
 print("Missing team-game durations:", missing)
 
 if missing:
-    raise ValueError("Unable to verify all game durations.")
+    print("Warning: Unverified game durations:")
+    print(games.loc[
+        games["GameMinutes"].isna(),
+        ["GAME_ID", "TEAM_NAME", "minutes"]
+    ].to_string(index=False))
+
+    games["GameMinutes"] = games["GameMinutes"].fillna(48)
+
+    print("Missing durations estimated at 48 minutes.")
+
 
 tempo = games.groupby('TEAM_NAME').agg(TotalPossessions=('GAME_POSS', 'sum'), TotalMinutes=('GameMinutes', 'sum'))
 tempo['Pace'] = 48 * tempo['TotalPossessions'] / tempo['TotalMinutes']
