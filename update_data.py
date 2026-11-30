@@ -61,8 +61,28 @@ model['OppAdjNet'] = model['OPPONENT'].map(ratings['AdjNet'])
 sos = model.groupby('TEAM_NAME').agg(SOS=('OppAdjNet', 'mean'))
 sos['SOS_Rank'] = sos['SOS'].rank(ascending=False, method='min').astype(int)
 
-minute_parts = games['minutes'].str.split(':', expand=True)
-games['GameMinutes'] = (minute_parts[0].astype(float) + minute_parts[1].astype(float) / 60) / 5
+minute_parts = games["minutes"].astype(str).str.split(":", expand=True)
+
+games["GameMinutes"] = (
+    pd.to_numeric(minute_parts[0], errors="coerce")
+    + pd.to_numeric(minute_parts[1], errors="coerce") / 60
+) / 5
+
+valid = games["GameMinutes"].isin([48, 53, 58, 63, 68, 73])
+
+games["GameMinutes"] = games["GameMinutes"].where(valid)
+
+games["GameMinutes"] = games.groupby(
+    "GAME_ID"
+)["GameMinutes"].transform("max")
+
+missing = games["GameMinutes"].isna().sum()
+
+print("Missing team-game durations:", missing)
+
+if missing:
+    raise ValueError("Unable to verify all game durations.")
+
 tempo = games.groupby('TEAM_NAME').agg(TotalPossessions=('GAME_POSS', 'sum'), TotalMinutes=('GameMinutes', 'sum'))
 tempo['Pace'] = 48 * tempo['TotalPossessions'] / tempo['TotalMinutes']
 tempo['Pace_Rank'] = tempo['Pace'].rank(ascending=False, method='min').astype(int)
