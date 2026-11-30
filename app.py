@@ -9,7 +9,7 @@ st.set_page_config(
 )
 
 st.title("2026-27 Ottiger NBA Rankings")
-st.caption("2026–27 NBA Advanced Ratings & Predictive Analytics")
+st.caption("2026–27 NBA Advanced Power Rankings")
 
 data = pd.read_csv("nba_rankings.csv")
 
