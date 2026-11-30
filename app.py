@@ -3,12 +3,12 @@ import streamlit as st
 import pandas as pd
 
 st.set_page_config(
-    page_title="NBA Analytics",
+    page_title="rottiger",
     page_icon="🏀",
     layout="wide"
 )
 
-st.title("NBA Analytics")
+st.title("2026-27 Ottiger NBA Rankings")
 st.caption("2026–27 NBA Advanced Ratings & Predictive Analytics")
 
 data = pd.read_csv("nba_rankings.csv")
