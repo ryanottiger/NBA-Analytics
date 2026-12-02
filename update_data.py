@@ -61,37 +61,16 @@ model['OppAdjNet'] = model['OPPONENT'].map(ratings['AdjNet'])
 sos = model.groupby('TEAM_NAME').agg(SOS=('OppAdjNet', 'mean'))
 sos['SOS_Rank'] = sos['SOS'].rank(ascending=False, method='min').astype(int)
 
-minute_parts = games["minutes"].astype(str).str.split(":", expand=True)
-
-games["GameMinutes"] = (
-    pd.to_numeric(minute_parts[0], errors="coerce")
-    + pd.to_numeric(minute_parts[1], errors="coerce") / 60
-) / 5
-
-valid = games["GameMinutes"].isin([48, 53, 58, 63, 68, 73])
-
-games["GameMinutes"] = games["GameMinutes"].where(valid)
-
-games["GameMinutes"] = games.groupby(
-    "GAME_ID"
-)["GameMinutes"].transform("max")
-
-missing = games["GameMinutes"].isna().sum()
-
-print("Missing team-game durations:", missing)
-
-if missing:
-    print("Warning: Unverified game durations:")
-    print(games.loc[
-        games["GameMinutes"].isna(),
-        ["GAME_ID", "TEAM_NAME", "minutes"]
-    ].to_string(index=False))
-
-    games["GameMinutes"] = games["GameMinutes"].fillna(48)
-
-    print("Missing durations estimated at 48 minutes.")
-
-
+minute_parts = games['minutes'].astype(str).str.split(':', expand=True)
+games['GameMinutes'] = (pd.to_numeric(minute_parts[0], errors='coerce') + pd.to_numeric(minute_parts[1], errors='coerce') / 60) / 5
+valid = games['GameMinutes'].isin([48, 53, 58, 63, 68, 73])
+games['GameMinutes'] = games['GameMinutes'].where(valid)
+games['GameMinutes'] = games.groupby('GAME_ID')['GameMinutes'].transform('max')
+missing = games['GameMinutes'].isna()
+if missing.any():
+    print('Warning: estimating missing game durations at 48 minutes:')
+    print(games.loc[missing, ['GAME_ID', 'TEAM_NAME', 'minutes']].to_string(index=False))
+    games['GameMinutes'] = games['GameMinutes'].fillna(48)
 tempo = games.groupby('TEAM_NAME').agg(TotalPossessions=('GAME_POSS', 'sum'), TotalMinutes=('GameMinutes', 'sum'))
 tempo['Pace'] = 48 * tempo['TotalPossessions'] / tempo['TotalMinutes']
 tempo['Pace_Rank'] = tempo['Pace'].rank(ascending=False, method='min').astype(int)
@@ -123,3 +102,152 @@ games = games.drop(columns=['GAME_DATE'], errors='ignore').merge(schedule, on='G
 print('Total games:', games['GAME_ID'].nunique())
 print('Games missing dates:', games.loc[games['GAME_DATE'].isna(), 'GAME_ID'].nunique())
 print('Earliest game:', games['GAME_DATE'].min())
+print('Latest game:', games['GAME_DATE'].max())
+
+def calculate_ratings(data):
+    data = data.copy()
+    avg = 100 * data['PTS'].sum() / data['GAME_POSS'].sum()
+    totals = data.groupby('TEAM_NAME').agg(PTS=('PTS', 'sum'), OPP_PTS=('OPP_PTS', 'sum'), POSS=('GAME_POSS', 'sum'), Minutes=('GameMinutes', 'sum'), GP=('GAME_ID', 'nunique'), Wins=('WIN', 'sum'))
+    r = pd.DataFrame(index=totals.index)
+    r['ORtg'] = 100 * totals['PTS'] / totals['POSS']
+    r['DRtg'] = 100 * totals['OPP_PTS'] / totals['POSS']
+    r['NetRtg'] = r['ORtg'] - r['DRtg']
+    r['AdjO'] = r['ORtg']
+    r['AdjD'] = r['DRtg']
+    r['Pace'] = 48 * totals['POSS'] / totals['Minutes']
+    r['WinPct'] = totals['Wins'] / totals['GP']
+    r['GP'] = totals['GP']
+    for i in range(100):
+        data['WeightedO'] = (data['ORtg'] - data['OPPONENT'].map(r['AdjD']) + avg) * data['GAME_POSS']
+        data['WeightedD'] = (data['DRtg'] - data['OPPONENT'].map(r['AdjO']) + avg) * data['GAME_POSS']
+        new_o = data.groupby('TEAM_NAME')['WeightedO'].sum() / totals['POSS']
+        new_d = data.groupby('TEAM_NAME')['WeightedD'].sum() / totals['POSS']
+        new_o += avg - np.average(new_o, weights=totals['POSS'])
+        new_d += avg - np.average(new_d, weights=totals['POSS'])
+        r['AdjO'] = 0.5 * r['AdjO'] + 0.5 * new_o
+        r['AdjD'] = 0.5 * r['AdjD'] + 0.5 * new_d
+    r['AdjNet'] = r['AdjO'] - r['AdjD']
+    return r
+print('Ratings function created successfully.')
+
+backtest_data = games.copy()
+opponents = games[['GAME_ID', 'TEAM_ID', 'TEAM_NAME']].rename(columns={'TEAM_ID': 'OPP_ID', 'TEAM_NAME': 'OPPONENT'})
+backtest_data = backtest_data.merge(opponents, on='GAME_ID')
+backtest_data = backtest_data[backtest_data['TEAM_ID'] != backtest_data['OPP_ID']].copy()
+backtest_data = backtest_data.sort_values('GAME_DATE')
+print('Games:', backtest_data['GAME_ID'].nunique())
+print('Game days:', backtest_data['GAME_DATE'].nunique())
+
+results = []
+dates = sorted(backtest_data['GAME_DATE'].unique())
+for date in dates:
+    training = backtest_data[backtest_data['GAME_DATE'] < date].copy()
+    testing = backtest_data[(backtest_data['GAME_DATE'] == date) & (backtest_data['side'] == 'home')]
+    if training['TEAM_NAME'].nunique() < 30:
+        continue
+    r = calculate_ratings(training)
+    previous_home = training[training['side'] == 'home'].copy()
+    expected = (previous_home['TEAM_NAME'].map(r['AdjNet']) - previous_home['OPPONENT'].map(r['AdjNet'])) * previous_home['GAME_POSS'] / 100
+    hca = (previous_home['PTS'] - previous_home['OPP_PTS'] - expected).mean()
+    for _, game in testing.iterrows():
+        home = game['TEAM_NAME']
+        away = game['OPPONENT']
+        if r.loc[home, 'GP'] < 5 or r.loc[away, 'GP'] < 5:
+            continue
+        pace = (r.loc[home, 'Pace'] + r.loc[away, 'Pace']) / 2
+        predicted = (r.loc[home, 'AdjNet'] - r.loc[away, 'AdjNet']) * pace / 100 + hca
+        raw_prediction = (r.loc[home, 'NetRtg'] - r.loc[away, 'NetRtg']) * pace / 100 + hca
+        record_prediction = r.loc[home, 'WinPct'] >= r.loc[away, 'WinPct']
+        actual = game['PTS'] - game['OPP_PTS']
+        results.append({'Date': date, 'Home': home, 'Away': away, 'PredictedMargin': predicted, 'ActualMargin': actual, 'RawMargin': raw_prediction, 'ModelCorrect': (predicted >= 0) == (actual > 0), 'RawCorrect': (raw_prediction >= 0) == (actual > 0), 'RecordCorrect': record_prediction == (actual > 0), 'HomeCorrect': actual > 0})
+backtest = pd.DataFrame(results)
+print('Backtested games:', len(backtest))
+
+errors = backtest['ActualMargin'] - backtest['PredictedMargin']
+raw_errors = backtest['ActualMargin'] - backtest['RawMargin']
+print('TRUE BACKTEST RESULTS')
+print('--------------------------')
+print('Games evaluated:', len(backtest))
+print('Winner accuracy:', f"{backtest['ModelCorrect'].mean():.2%}")
+print('Adjusted model MAE:', round(errors.abs().mean(), 2))
+print('Raw model MAE:', round(raw_errors.abs().mean(), 2))
+print('Adjusted model RMSE:', round(np.sqrt((errors ** 2).mean()), 2))
+print('Raw model RMSE:', round(np.sqrt((raw_errors ** 2).mean()), 2))
+print('Out-of-sample margin standard deviation:', round(errors.std(), 2))
+
+factor_columns = ['GAME_ID', 'TEAM_ID', 'FGA', 'field_goals_made', 'three_pointers_made', 'FTA', 'free_throws_made', 'TOV', 'OREB', 'rebounds_defensive']
+opponent_stats = games[factor_columns].copy()
+opponent_stats = opponent_stats.rename(columns={col: 'Opp_' + col for col in factor_columns if col != 'GAME_ID'})
+factors = games.merge(opponent_stats, on='GAME_ID')
+factors = factors[factors['TEAM_ID'] != factors['Opp_TEAM_ID']].copy()
+columns = [col for col in factor_columns if col not in ['GAME_ID', 'TEAM_ID']]
+totals = factors.groupby('TEAM_NAME')[columns + ['Opp_' + col for col in columns]].sum()
+four_factors = pd.DataFrame(index=totals.index)
+for prefix, label in [('', 'Off'), ('Opp_', 'Def')]:
+    t = totals
+    other = 'Opp_' if prefix == '' else ''
+    four_factors[label + '_eFG'] = (t[prefix + 'field_goals_made'] + 0.5 * t[prefix + 'three_pointers_made']) / t[prefix + 'FGA']
+    four_factors[label + '_TOV'] = t[prefix + 'TOV'] / (t[prefix + 'FGA'] + 0.44 * t[prefix + 'FTA'] + t[prefix + 'TOV'])
+    four_factors[label + '_ORB'] = t[prefix + 'OREB'] / (t[prefix + 'OREB'] + t[other + 'rebounds_defensive'])
+    four_factors[label + '_FTR'] = t[prefix + 'free_throws_made'] / t[prefix + 'FGA']
+
+higher_is_better = ['Off_eFG', 'Off_ORB', 'Off_FTR', 'Def_TOV']
+for column in list(four_factors.columns):
+    four_factors[column + '_Rank'] = four_factors[column].rank(ascending=column not in higher_is_better, method='min').astype(int)
+
+def stabilize_ratings(r, prior_games=10):
+    r = r.copy()
+    weight = r['GP'] / (r['GP'] + prior_games)
+    r['StabilizedNet'] = r['AdjNet'] * weight
+    return r
+stabilized = stabilize_ratings(calculate_ratings(backtest_data))
+
+stabilized_results = []
+for date in sorted(backtest_data['GAME_DATE'].unique()):
+    training = backtest_data[backtest_data['GAME_DATE'] < date].copy()
+    testing = backtest_data[(backtest_data['GAME_DATE'] == date) & (backtest_data['side'] == 'home')]
+    if training['TEAM_NAME'].nunique() < 30:
+        continue
+    r = stabilize_ratings(calculate_ratings(training))
+    previous_home = training[training['side'] == 'home']
+    expected = (previous_home['TEAM_NAME'].map(r['AdjNet']) - previous_home['OPPONENT'].map(r['AdjNet'])) * previous_home['GAME_POSS'] / 100
+    hca = (previous_home['PTS'] - previous_home['OPP_PTS'] - expected).mean()
+    for _, game in testing.iterrows():
+        home = game['TEAM_NAME']
+        away = game['OPPONENT']
+        if r.loc[home, 'GP'] < 5 or r.loc[away, 'GP'] < 5:
+            continue
+        pace = (r.loc[home, 'Pace'] + r.loc[away, 'Pace']) / 2
+        predicted = (r.loc[home, 'StabilizedNet'] - r.loc[away, 'StabilizedNet']) * pace / 100 + hca
+        actual = game['PTS'] - game['OPP_PTS']
+        stabilized_results.append({'Date': date, 'Home': home, 'Away': away, 'PredictedMargin': predicted, 'ActualMargin': actual, 'Correct': (predicted >= 0) == (actual > 0)})
+stabilized_backtest = pd.DataFrame(stabilized_results)
+print('Games tested:', len(stabilized_backtest))
+
+v2_errors = stabilized_backtest['ActualMargin'] - stabilized_backtest['PredictedMargin']
+model_comparison = pd.DataFrame({'Model': ['Raw Net Rating', 'V1 - Opponent Adjusted', 'V2 - Stabilized'], 'Accuracy': [backtest['RawCorrect'].mean(), backtest['ModelCorrect'].mean(), stabilized_backtest['Correct'].mean()], 'MAE': [raw_errors.abs().mean(), errors.abs().mean(), v2_errors.abs().mean()], 'RMSE': [np.sqrt((raw_errors ** 2).mean()), np.sqrt((errors ** 2).mean()), np.sqrt((v2_errors ** 2).mean())]})
+
+luck = master.set_index('TEAM_NAME')[['W', 'L', 'WinPct', 'ORtg', 'DRtg']].copy()
+exponent = 14
+luck['ExpectedWinPct'] = luck['ORtg'] ** exponent / (luck['ORtg'] ** exponent + luck['DRtg'] ** exponent)
+luck['Luck'] = luck['WinPct'] - luck['ExpectedWinPct']
+luck['ExpectedWins'] = luck['ExpectedWinPct'] * (luck['W'] + luck['L'])
+luck['WinsAboveExpected'] = luck['W'] - luck['ExpectedWins']
+luck['Luck_Rank'] = luck['Luck'].rank(ascending=False, method='min').astype(int)
+
+master_extended = master.merge(four_factors.reset_index(), on="TEAM_NAME", validate="one_to_one").merge(luck[["Luck", "Luck_Rank"]].reset_index(), on="TEAM_NAME", validate="one_to_one").sort_values("AdjNet", ascending=False).reset_index(drop=True)
+master_extended.index += 1
+master_extended.index.name = "Rank"
+assert len(master_extended) == 30
+assert games["GAME_DATE"].notna().all()
+assert len(backtest) == len(stabilized_backtest) and len(backtest) > 0
+assert np.isfinite(master_extended.select_dtypes(include="number").to_numpy(dtype=float)).all()
+assert np.isfinite(model_comparison[["Accuracy", "MAE", "RMSE"]].to_numpy()).all()
+if Path("nba_rankings.csv").exists():
+    old = pd.read_csv("nba_rankings.csv")
+    assert master_extended["GP"].sum() >= old["GP"].sum(), "Source has fewer games than published data"
+master_extended.to_csv("nba_rankings.csv", index=True)
+model_comparison.to_csv("nba_model_performance.csv", index=False)
+print("Updated through", games["GAME_DATE"].max())
+
+print("Published CSV game count:", int(master_extended["GP"].sum() / 2))
